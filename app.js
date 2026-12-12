@@ -43,7 +43,7 @@ function comprimir(file, max = 1600, q = 0.8) {
 }
 
 async function cargarOT(force) {
-  if (!CACHE.ot || force) { const { data } = await sb.from('ot').select('id,numero,clase,nombre,cliente,estado,estado_operativo,tipo').order('numero', { ascending: false }); CACHE.ot = data || []; }
+  if (!CACHE.ot || force) { const { data } = await sb.from('ot').select('id,numero,clase,nombre,cliente,estado,estado_operativo,tipo,fecha_entrega,entregado_fecha,entrega_aviso,entrega_motivo').order('numero', { ascending: false }); CACHE.ot = data || []; }
   return CACHE.ot;
 }
 async function cargarPerfiles() {
@@ -340,6 +340,27 @@ async function formInterna(base, despues) {
   };
 }
 
+// ---------- fecha de entrega (programada en el Maestro; 11/12/2026) ----------
+const diasEntre = (a, b) => Math.round((new Date(a + 'T12:00:00') - new Date(b + 'T12:00:00')) / 864e5);
+function entregaOT(o) {
+  if (!o || !o.fecha_entrega) return o?.entregado_fecha ? { cls: 'ok', txt: 'Entregado' } : null;
+  if (o.entregado_fecha) { const at = diasEntre(o.entregado_fecha, o.fecha_entrega); return at > 0 ? { cls: 'tarde', txt: `Entregado con ${at} día${at === 1 ? '' : 's'} de atraso` } : { cls: 'ok', txt: 'Entregado a tiempo' }; }
+  const d = diasEntre(o.fecha_entrega, hoyLima()), av = o.entrega_aviso ?? 3;
+  if (d < 0) return { cls: 'rojo', d, txt: `Vencida hace ${-d} día${d === -1 ? '' : 's'}` };
+  if (d === 0) return { cls: 'amarillo', d, txt: 'Vence hoy' };
+  if (d <= av) return { cls: 'amarillo', d, txt: `Vence en ${d} día${d === 1 ? '' : 's'}` };
+  return { cls: 'verde', d, txt: `Faltan ${d} días` };
+}
+const PUNTO_ENT = { verde: '🟢', amarillo: '🟡', rojo: '🔴', ok: '✅', tarde: '⚠️' };
+const chipEnt = (o, conFecha = true) => { const e = entregaOT(o); return e ? `<span class="chip ent-${e.cls}" title="Fecha de entrega comprometida${o.entrega_motivo ? ' · reprogramada: ' + esc(o.entrega_motivo) : ''}">${PUNTO_ENT[e.cls]} ${e.txt}${conFecha && o.fecha_entrega ? ' · ' + fdate(o.fecha_entrega) : ''}</span>` : ''; };
+async function bannerEntregas() {
+  const caja = document.getElementById('banner-ent'); if (!caja) return;
+  const { data } = await sb.rpc('entregas_alerta', { p_fecha: hoyLima() });
+  const l = data || [];
+  if (!l.length) { caja.innerHTML = ''; return; }
+  caja.innerHTML = `<div class="card banner-ent"><b>📅 Entregas comprometidas</b>${l.map(x => `<a class="ent-fila" href="#/ot/${x.ot_id}"><span>${x.estado === 'VENCIDA' ? '🔴' : '🟡'}</span><span class="mono">${esc(x.ot)}</span><span>${esc(x.nombre || '')}${x.cliente ? ` <span class="muted">· ${esc(x.cliente)}</span>` : ''}</span><span class="${x.estado === 'VENCIDA' ? 'rojo-t' : 'amb-t'}"><b>${x.dias < 0 ? `Vencida hace ${-x.dias} día${x.dias === -1 ? '' : 's'}` : x.dias === 0 ? 'Vence hoy' : `Vence en ${x.dias} día${x.dias === 1 ? '' : 's'}`}</b> (${fdate(x.fecha_entrega)})${x.dias_sin_avance != null && x.dias_sin_avance >= 2 ? ` · <span class="rojo-t">${x.dias_sin_avance} días sin avance</span>` : (x.ultimo_avance ? '' : ' · <span class="rojo-t">sin avances</span>')}</span></a>`).join('')}</div>`;
+}
+
 // ---------- Mi día ----------
 async function miDia(fecha) {
   fecha = fecha || hoyLima();
@@ -350,8 +371,8 @@ async function miDia(fecha) {
    <div class="card row no-print"><div><label>Fecha</label><input type="date" id="f-fecha" value="${fecha}" max="${hoyLima()}"></div>
    ${verTodos ? `<div><label>Técnico</label><select id="f-tec"><option value="">Todos</option>${tecnicos.map(t => `<option value="${t.id}">${esc(titleCase(t.nombre))}</option>`).join('')}</select></div>` : ''}
    <div style="flex:0 0 auto;display:flex;gap:8px"><button id="interna" type="button">+ Actividad interna</button><button class="pri" id="nuevo">+ Registrar avance</button></div></div>
-   <div id="banner-ot" class="no-print"></div><div id="banner-rev" class="no-print"></div><div id="kp" class="kpis"></div><div id="jornada" class="card jornada-card"></div><div id="lista" style="margin-top:12px"><div class="loading">Cargando…</div></div>`;
-  bannerOT();
+   <div id="banner-ot" class="no-print"></div><div id="banner-ent" class="no-print"></div><div id="banner-rev" class="no-print"></div><div id="kp" class="kpis"></div><div id="jornada" class="card jornada-card"></div><div id="lista" style="margin-top:12px"><div class="loading">Cargando…</div></div>`;
+  bannerOT(); bannerEntregas();
   $('#f-fecha').onchange = e => { location.hash = '#/dia/' + e.target.value; };
   const cargar = async () => {
     let q = sb.from('avances').select('*, ingreso:ingresos(codigo,nombre,cliente)').eq('fecha', fecha).order('created_at');
@@ -405,7 +426,7 @@ async function formAvance(a, despues) {
   const otros = ots.filter(o => !activos.includes(o));
   modal(`<h1>${a.id ? 'Editar avance' : 'Registrar avance'}</h1>
    <div class="row"><div style="flex:2 1 320px"><label>OT / Proyecto interno *</label><select id="a-ot"><option value="">— Elige —</option>
-     ${(pends || []).length ? `<optgroup label="Sin OT todavía (por aprobar)">${pends.map(optI).join('')}</optgroup>` : ''}<optgroup label="En curso">${activos.map(opt).join('')}</optgroup><optgroup label="Cerradas / historial">${otros.map(opt).join('')}</optgroup></select></div>
+     ${(pends || []).length ? `<optgroup label="Sin OT todavía (por aprobar)">${pends.map(optI).join('')}</optgroup>` : ''}<optgroup label="En curso">${activos.map(opt).join('')}</optgroup><optgroup label="Cerradas / historial">${otros.map(opt).join('')}</optgroup></select><div id="a-ent" class="ent-nota"></div></div>
      <div><label>Fecha</label><input type="date" id="a-fecha" value="${a.fecha || hoyLima()}" max="${hoyLima()}" ${esSup() ? '' : 'min="' + new Date(Date.now() - 3 * 864e5).toLocaleDateString('en-CA', { timeZone: 'America/Lima' }) + '"'}></div></div>
    <div class="row" style="margin-top:8px"><div style="flex:2 1 300px"><label>Equipo / componente</label><select id="a-comp"><option value="">— Sin componente específico —</option></select></div>
      <div><label>N° de serie</label><input id="a-serie" value="${esc(a.numero_serie || '')}" placeholder="Si no está en la lista"></div></div>
@@ -441,7 +462,8 @@ async function formAvance(a, despues) {
     racha = data || 0; const box = $('#a-rep-box'); if (!box) return;
     box.classList.toggle('hidden', racha < 2); if (racha >= 2) $('#a-rep-tit').textContent = `⚠ Actividad repetida: sería el día ${racha + 1} seguido`;
   };
-  $('#a-ot').onchange = async () => { await cargarComp(); verRacha(); }; await cargarComp();
+  const notaEnt = () => { const o = ots.find(x => x.id === $('#a-ot').value); const e = entregaOT(o); $('#a-ent').innerHTML = e && o.fecha_entrega && !o.entregado_fecha ? `Entrega comprometida: <b>${fdate(o.fecha_entrega)}</b> · ${PUNTO_ENT[e.cls]} ${e.txt}` : ''; };
+  $('#a-ot').onchange = async () => { notaEnt(); await cargarComp(); verRacha(); }; notaEnt(); await cargarComp();
   $('#a-comp').onchange = e => { const op = e.target.selectedOptions[0]; const s = op?.dataset.serie; if (s) $('#a-serie').value = s; if (op?.dataset.eq && !$('#a-equipo').value.trim()) $('#a-equipo').value = op.dataset.eq; verRacha(); };
   ['#a-serie', '#a-tipo', '#a-fecha'].forEach(q => $(q).addEventListener('change', verRacha)); verRacha();
   $('#a-cancel').onclick = cerrarModal;
@@ -485,7 +507,7 @@ async function listaOT() {
    <div class="card row"><div><label>Buscar</label><input id="q" placeholder="N°, nombre o cliente"></div>
    <div style="flex:0 0 200px"><label>Estado</label><select id="fil"><option value="act">En curso</option><option value="POR_INICIAR">Por iniciar</option><option value="EN_PROCESO">En proceso</option><option value="TERMINADO">Terminado</option><option value="ENTREGADO">Entregado</option><option value="">Todas</option></select></div></div>
    <div class="leyenda-est"><span class="chip est est-ini">Por iniciar</span><span class="chip est est-pro">En proceso</span><span class="chip est est-ter">Terminado</span><span class="chip est est-ent">Entregado</span></div>
-   <div class="card" style="padding:0;overflow:auto"><table><thead><tr><th>N°</th><th id="th-nom">Servicio</th><th id="th-cli">Cliente</th><th>Estado</th></tr></thead><tbody id="tb"></tbody></table></div>`;
+   <div class="card" style="padding:0;overflow:auto"><table><thead><tr><th>N°</th><th id="th-nom">Servicio</th><th id="th-cli">Cliente</th><th>Estado</th><th>Entrega</th></tr></thead><tbody id="tb"></tbody></table></div>`;
   const pintar = () => {
     const q = $('#q').value.toLowerCase(), f = $('#fil').value, pi = OT_TAB === 'pi';
     const enCurso = o => o.estado !== 'finalizado' && o.estado !== 'cancelado';
@@ -495,7 +517,7 @@ async function listaOT() {
     document.querySelectorAll('.seg-ot button').forEach(b => b.classList.toggle('on', b.dataset.tab === OT_TAB));
     $('#th-nom').textContent = pi ? 'Proyecto interno' : 'Servicio'; $('#th-cli').textContent = pi ? 'Área' : 'Cliente';
     const l = grupo.filter(o => pasa(o) && (!q || [o.numero, o.nombre, o.cliente].join(' ').toLowerCase().includes(q)));
-    $('#tb').innerHTML = l.map(o => `<tr class="click" data-id="${o.id}"><td class="mono">${esc(o.numero)}</td><td>${esc(o.nombre)}</td><td>${esc(o.cliente || (pi ? 'Proyecto interno' : ''))}</td><td>${chipOp(o)}</td></tr>`).join('') || `<tr><td colspan="4" class="muted">Sin ${pi ? 'proyectos internos' : 'OT'} para este filtro</td></tr>`;
+    $('#tb').innerHTML = l.map(o => `<tr class="click" data-id="${o.id}"><td class="mono">${esc(o.numero)}</td><td>${esc(o.nombre)}</td><td>${esc(o.cliente || (pi ? 'Proyecto interno' : ''))}</td><td>${chipOp(o)}</td><td>${chipEnt(o) || '<span class="muted">—</span>'}</td></tr>`).join('') || `<tr><td colspan="5" class="muted">Sin ${pi ? 'proyectos internos' : 'OT'} para este filtro</td></tr>`;
     $('#tb').querySelectorAll('tr[data-id]').forEach(r => r.onclick = () => location.hash = '#/ot/' + r.dataset.id);
   };
   document.querySelectorAll('.seg-ot button').forEach(b => b.onclick = () => { OT_TAB = b.dataset.tab; pintar(); });
@@ -523,6 +545,7 @@ async function vistaOT(id) {
   const horas = (avs || []).reduce((s, a) => s + (+a.horas || 0), 0);
   let html = `<p class="no-print"><a href="#/ot">← OT / PI</a></p><h1><span class="mono">${esc(o.numero)}</span> · ${esc(o.nombre)}</h1>
    <div class="muted">${esc(o.cliente || (o.clase === 'INTERNO' ? 'Proyecto interno' : ''))} · ${esc(o.tipo || '')} · ${esc(o.estado_operativo || o.estado || '')}</div>
+   ${o.fecha_entrega || o.entregado_fecha ? `<div style="margin-top:6px">Entrega comprometida: <b>${fdate(o.fecha_entrega)}</b> ${chipEnt(o, false)}${o.entrega_motivo ? `<div class="muted">Reprogramada: ${esc(o.entrega_motivo)}</div>` : ''}</div>` : ''}
    <div class="kpis" style="margin-top:10px"><div class="kpi"><b>${(avs || []).length}</b>registros</div><div class="kpi"><b>${horas.toFixed(1)}</b>horas</div><div class="kpi"><b>${new Set((avs || []).map(a => a.tecnico_id)).size}</b>técnicos</div></div>
    <h2>Equipos / componentes</h2><div class="card" style="padding:0;overflow:auto">${(comps || []).length ? `<table><thead><tr><th>Descripción</th><th>N° parte</th><th>N° serie</th></tr></thead><tbody>${comps.map(c => `<tr><td>${esc([c.descripcion, c.marca, c.modelo].filter(Boolean).join(' '))}</td><td class="mono">${esc(c.numero_parte || '')}</td><td>${c.numero_serie ? `<a class="mono" href="#/serie/${encodeURIComponent(c.numero_serie)}">${esc(c.numero_serie)}</a>` : ''}</td></tr>`).join('')}</tbody></table>` : '<div class="muted" style="padding:10px">Sin componentes registrados en el Maestro.</div>'}</div>
    ${esSup() ? `<h2>Informes técnicos</h2><div class="card" style="overflow:auto">${tablaInformes(infs || [], false)}</div>` : ''}
@@ -706,9 +729,10 @@ async function vistaAprobar(id) {
 // ---------- alertas del reporte ----------
 function htmlAlertas(al) {
   if (!al) return '';
-  const rep = al.repetidas || [], sa = al.sin_avance || [], sr = al.sin_registro || [], sv = al.sin_revisar || { total: 0, dias: [] }, ia = al.informes_por_aprobar || [];
-  if (!rep.length && !sa.length && !sr.length && !sv.total && !ia.length) return '<div class="card alerta-ok">✔ Sin alertas en el día.</div>';
+  const rep = al.repetidas || [], sa = al.sin_avance || [], sr = al.sin_registro || [], sv = al.sin_revisar || { total: 0, dias: [] }, ia = al.informes_por_aprobar || [], en = al.entregas || [];
+  if (!rep.length && !sa.length && !sr.length && !sv.total && !ia.length && !en.length) return '<div class="card alerta-ok">✔ Sin alertas en el día.</div>';
   let h = '<div class="card alerta-box"><b style="color:#C0392B">⚠ ALERTAS DEL DÍA</b>';
+  if (en.length) h += `<h3>Entregas vencidas o por vencer</h3><table><thead><tr><th></th><th>OT</th><th>Servicio</th><th>Cliente</th><th>Fecha de entrega</th><th>Situación</th><th>Último avance</th></tr></thead><tbody>${en.map(x => `<tr><td>${x.estado === 'VENCIDA' ? '🔴' : '🟡'}</td><td class="mono">${esc(x.ot)}</td><td>${esc(x.nombre || '')}</td><td>${esc(x.cliente || '')}</td><td>${fdate(x.fecha_entrega)}</td><td><b>${x.dias < 0 ? `Vencida hace ${-x.dias} día(s)` : x.dias === 0 ? 'Vence hoy' : `Vence en ${x.dias} día(s)`}</b>${x.motivo ? `<div class="muted">Reprogramada: ${esc(x.motivo)}</div>` : ''}</td><td>${x.ultimo_avance ? fdate(x.ultimo_avance) + (x.dias_sin_avance >= 2 ? ` <b style="color:#C0392B">(${x.dias_sin_avance} días sin avance)</b>` : '') : '<b style="color:#C0392B">Sin avances</b>'}</td></tr>`).join('')}</tbody></table>`;
   if (rep.length) h += `<h3>Actividades repetidas (3 días o más seguidos)</h3><table><thead><tr><th>Técnico</th><th>OT</th><th>Equipo / serie</th><th>Actividad</th><th>Días</th><th>Motivo</th><th>Comentario supervisor</th></tr></thead><tbody>${rep.map(x => `<tr><td>${esc(titleCase(x.tecnico))}</td><td class="mono">${esc(x.ot)}</td><td>${esc(x.equipo || '')}${x.serie ? '<br><span class="muted">S/N ' + esc(x.serie) + '</span>' : ''}</td><td>${esc(TIPOS[x.tipo] || x.tipo)}: ${esc((x.actividad || '').slice(0, 120))}</td><td><b>${x.dias}</b></td><td>${esc(MOTIVOS[x.motivo] || '—')}${x.detalle ? '<br><span class="muted">' + esc(x.detalle) + '</span>' : ''}</td><td>${esc(x.comentario || 'Pendiente de revisión')}</td></tr>`).join('')}</tbody></table>`;
   if (sa.length) h += `<h3>OT / PI en curso sin avance (3 días o más)</h3><table><thead><tr><th>OT</th><th>Servicio</th><th>Cliente</th><th>Último registro</th><th>Días sin avance</th><th>Último estado</th></tr></thead><tbody>${sa.map(x => `<tr><td class="mono">${esc(x.ot)}</td><td>${esc(x.nombre || '')}</td><td>${esc(x.cliente || '')}</td><td>${fdate(x.ultimo)}</td><td><b>${x.dias}</b></td><td>${esc(ESTADOS[x.estado]?.[0] || x.estado || '')}</td></tr>`).join('')}</tbody></table>`;
   if (ia.length) h += `<h3>Informes técnicos pendientes de aprobación de Gerencia</h3><p>${ia.map(x => `<b class="mono">${esc(x.numero || '')}</b> (${esc(x.ot)}, ${x.dias} día(s))`).join(' · ')}</p>`;
